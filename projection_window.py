@@ -5,6 +5,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from geometry import compute_homography, transform_point
+from window_capture import get_display_bounds_for_point, list_display_bounds
 
 
 class ProjWindowBase(tk.Toplevel):
@@ -14,7 +15,9 @@ class ProjWindowBase(tk.Toplevel):
         self.app = app
         self.proj_idx = proj_idx
         self.configure(bg='black')
-        self.canvas = tk.Canvas(self, bg='black', highlightthickness=0)
+        self.pack_propagate(False)
+        self.canvas = tk.Canvas(self, bg='black', highlightthickness=0,
+                                borderwidth=0)
         self.canvas.pack(fill=tk.BOTH, expand=True)
         self._photo = None
         self._render_size = (960, 540)
@@ -304,6 +307,32 @@ class ProjWindowBase(tk.Toplevel):
         self._photo = ImageTk.PhotoImage(img)
         self.canvas.delete('all')
         self.canvas.create_image(0, 0, anchor='nw', image=self._photo)
+        # デバッグ: 実際に描画に使ったキャンバス寸法を四隅に表示
+        if getattr(self.app, '_debug_show_canvas_size', False):
+            ww = self.winfo_width()
+            wh = self.winfo_height()
+            wx = self.winfo_x()
+            wy = self.winfo_y()
+            label = f"canvas {cw}x{ch}  win {ww}x{wh}@({wx},{wy})"
+            for x, y, anc in [(4, 4, 'nw'), (cw - 4, 4, 'ne'),
+                              (4, ch - 4, 'sw'), (cw - 4, ch - 4, 'se')]:
+                self.canvas.create_text(x, y, text=label, anchor=anc,
+                                        fill='yellow', font=('Menlo', 12, 'bold'))
+            # 全ディスプレイ一覧を中央に表示
+            displays = list_display_bounds()
+            lines = [f"displays ({len(displays)}):"]
+            for i, (x, y, w, h, prim, pw, ph) in enumerate(displays):
+                p = " *primary" if prim else ""
+                pix = f" pixels={pw}x{ph}" if (pw != w or ph != h) else ""
+                lines.append(f"  [{i}] pts=({x},{y}) {w}x{h}{pix}{p}")
+            lines.append(f"win center=({wx + ww // 2},{wy + wh // 2})")
+            for i, ln in enumerate(lines):
+                self.canvas.create_text(cw // 2, ch // 2 - 60 + i * 22,
+                                        text=ln, anchor='center',
+                                        fill='cyan', font=('Menlo', 14, 'bold'))
+            # 端まで届いているか一発で分かる 4 辺の枠線
+            self.canvas.create_rectangle(0, 0, cw - 1, ch - 1,
+                                         outline='magenta', width=2)
 
 
 class ProjectionWindow(ProjWindowBase):
@@ -314,11 +343,154 @@ class ProjectionWindow(ProjWindowBase):
         name = projectors[proj_idx]['name'] if proj_idx < len(projectors) else f'P{proj_idx+1}'
         self.title(f"{name} — F11: Fullscreen")
         self.geometry("960x540")
+        self._is_fullscreen = False
+        self._pre_fs_geometry = None
+        self._fs_target = None  # (w, h, x, y)
+        self._fs_reapplying = False
         self.bind('<F11>', self._toggle_fs)
         self.bind('f', self._toggle_fs)
+        self.bind('d', self._toggle_debug)
+
+    def _toggle_debug(self, event=None):
+        self.app._debug_show_canvas_size = not getattr(
+            self.app, '_debug_show_canvas_size', False)
 
     def _toggle_fs(self, event=None):
-        self.attributes('-fullscreen', not self.attributes('-fullscreen'))
+        if self._is_fullscreen:
+            self._exit_fullscreen()
+        else:
+            self._enter_fullscreen()
+
+    def _enter_fullscreen(self):
+        # macOS の -fullscreen / overrideredirect は tkinter/Aqua が「使える最大サイズ」
+        # を primary display 相当にクランプしてくる。PyObjC が入っていれば NSWindow を
+        # 直接叩いてこの制約をバイパスする。無ければ tkinter geometry で頑張る。
+        self.update_idletasks()
+        cx = self.winfo_x() + self.winfo_width() // 2
+        cy = self.winfo_y() + self.winfo_height() // 2
+        bounds = get_display_bounds_for_point(cx, cy)
+        self._pre_fs_geometry = self.geometry()
+        self._pre_fs_title = self.title()
+        print(f"[FS enter] win=({self.winfo_x()},{self.winfo_y()},{self.winfo_width()}x{self.winfo_height()}) "
+              f"center=({cx},{cy}) quartz_bounds={bounds}")
+        if bounds is None:
+            self.attributes('-fullscreen', True)
+            self._is_fullscreen = True
+            return
+        x, y, w, h = bounds
+        self._fs_target = (w, h, x, y)
+        # 一意タイトルで PyObjC が確実に自分の NSWindow を見つけられるようにする
+        marker_title = f"__ashiato_fs_marker_{id(self)}__"
+        self.title(marker_title)
+        self.update_idletasks()
+
+        applied = self._pyobjc_set_frame(marker_title, x, y, w, h)
+        print(f"[FS enter] pyobjc_setFrame={applied}")
+
+        if not applied:
+            # フォールバック: 従来通り overrideredirect + geometry で試す
+            self.withdraw()
+            self.overrideredirect(True)
+            self.wm_minsize(w, h)
+            self.wm_maxsize(w, h)
+            self.geometry(f"{w}x{h}+{x}+{y}")
+            self.deiconify()
+            self.update_idletasks()
+            self.geometry(f"{w}x{h}+{x}+{y}")
+            self.lift()
+            self.focus_force()
+            self.bind('<Configure>', self._on_fs_configure)
+            for delay in (30, 100, 250, 500, 1000):
+                self.after(delay, self._reapply_fs_geometry)
+
+        self.title(self._pre_fs_title)
+        self.update_idletasks()
+        print(f"[FS enter] after: win={self.winfo_width()}x{self.winfo_height()}@({self.winfo_x()},{self.winfo_y()}) "
+              f"canvas={self.canvas.winfo_width()}x{self.canvas.winfo_height()}")
+        self._is_fullscreen = True
+
+    def _pyobjc_set_frame(self, title, x, y, w, h):
+        """PyObjC 経由で NSWindow.setFrame_display_ を直接呼ぶ。
+        座標変換: tkinter/Quartz (top-left origin, y↓) → Cocoa (bottom-left of primary, y↑)"""
+        try:
+            from AppKit import NSApp, NSScreen
+        except ImportError:
+            return False
+        try:
+            screens = NSScreen.screens()
+            if not screens:
+                return False
+            # NSScreen.screens()[0] は "primary" ではなく main (menu bar 持ち)。
+            # Cocoa 座標系はどのスクリーンでも "primary の bottom-left = (0,0)" 起点。
+            # ここでの primary_h は "menu bar スクリーンの高さ" が欲しい。
+            # 一番安全なのは frame().origin.y == 0 のスクリーンを探すこと。
+            primary_h = None
+            for s in screens:
+                f = s.frame()
+                if int(f.origin.y) == 0 and int(f.origin.x) == 0:
+                    primary_h = f.size.height
+                    break
+            if primary_h is None:
+                primary_h = screens[0].frame().size.height
+            cocoa_y = primary_h - (y + h)
+            target = None
+            for win in NSApp.windows():
+                try:
+                    if win.title() == title:
+                        target = win
+                        break
+                except Exception:
+                    continue
+            if target is None:
+                print(f"[PyObjC] no window found with title={title}")
+                return False
+            # Cocoa 側のサイズ制約を解除してから setFrame
+            try:
+                from AppKit import NSMakeSize
+                target.setMinSize_(NSMakeSize(1, 1))
+                target.setMaxSize_(NSMakeSize(100000, 100000))
+            except Exception:
+                pass
+            target.setFrame_display_(((x, cocoa_y), (w, h)), True)
+            print(f"[PyObjC] setFrame ({x},{cocoa_y}) {w}x{h}  primary_h={primary_h}")
+            return True
+        except Exception as e:
+            print(f"[PyObjC setFrame] failed: {e}")
+            return False
+
+    def _reapply_fs_geometry(self):
+        if not self._is_fullscreen or not self._fs_target:
+            return
+        w, h, x, y = self._fs_target
+        if self.winfo_width() == w and self.winfo_height() == h:
+            return
+        self._fs_reapplying = True
+        try:
+            self.geometry(f"{w}x{h}+{x}+{y}")
+        finally:
+            self.after(0, lambda: setattr(self, '_fs_reapplying', False))
+
+    def _on_fs_configure(self, event):
+        if not self._is_fullscreen or not self._fs_target or self._fs_reapplying:
+            return
+        w, h, _, _ = self._fs_target
+        if event.width < w or event.height < h:
+            self._reapply_fs_geometry()
+
+    def _exit_fullscreen(self):
+        self.unbind('<Configure>')
+        self._fs_target = None
+        if self.attributes('-fullscreen'):
+            self.attributes('-fullscreen', False)
+        try:
+            self.overrideredirect(False)
+        except Exception:
+            pass
+        self.wm_minsize(1, 1)
+        self.wm_maxsize(self.winfo_screenwidth() * 4, self.winfo_screenheight() * 4)
+        if self._pre_fs_geometry:
+            self.geometry(self._pre_fs_geometry)
+        self._is_fullscreen = False
 
     def _on_esc(self, event=None):
         if self.app.calibrating and self.app.calib_proj_idx == self.proj_idx:
@@ -329,8 +501,8 @@ class ProjectionWindow(ProjWindowBase):
         elif self.app.positioning and (self.app.position_proj_idx == self.proj_idx
                                        or self.app.position_mode == 'global_rotate'):
             self.app.cancel_positioning()
-        else:
-            self.attributes('-fullscreen', False)
+        elif self._is_fullscreen:
+            self._exit_fullscreen()
 
 
 class PreviewWindow(ProjWindowBase):

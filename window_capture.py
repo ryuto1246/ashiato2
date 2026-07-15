@@ -8,6 +8,45 @@ import tempfile
 import os
 
 
+def list_display_bounds():
+    """全アクティブディスプレイの矩形 [(x, y, w, h, is_primary), ...] を返す。
+    Quartz が使えないなら []。"""
+    try:
+        import Quartz
+    except ImportError:
+        return []
+    try:
+        err, display_ids, count = Quartz.CGGetActiveDisplayList(32, None, None)
+        if err or not count:
+            return []
+        result = []
+        for did in display_ids[:count]:
+            b = Quartz.CGDisplayBounds(did)
+            x, y = int(b.origin.x), int(b.origin.y)
+            w, h = int(b.size.width), int(b.size.height)
+            is_primary = bool(Quartz.CGDisplayIsMain(did))
+            # 物理ピクセル寸法も取得（HiDPI 判定用）
+            try:
+                px_w = int(Quartz.CGDisplayPixelsWide(did))
+                px_h = int(Quartz.CGDisplayPixelsHigh(did))
+            except Exception:
+                px_w, px_h = w, h
+            result.append((x, y, w, h, is_primary, px_w, px_h))
+        return result
+    except Exception:
+        return []
+
+
+def get_display_bounds_for_point(px, py):
+    """点 (px, py) を含むディスプレイの矩形 (x, y, w, h) を返す。
+    Quartz が使えない/該当ディスプレイなしなら None。
+    座標系: 全ディスプレイをまたぐグローバル座標（プライマリ左上=0,0）。"""
+    for x, y, w, h, _, _, _ in list_display_bounds():
+        if x <= px < x + w and y <= py < y + h:
+            return (x, y, w, h)
+    return None
+
+
 def list_windows():
     """画面上のウィンドウ一覧を返す"""
     try:

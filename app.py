@@ -85,6 +85,9 @@ class App(CalibrationMixin):
         self.capture_mode = False
         self.capture_window_info = None
 
+        # デバッグ: プロジェクタウィンドウのキャンバス寸法を表示 (d キーでトグル)
+        self._debug_show_canvas_size = True
+
         self._build_ui()
         self._update()
 
